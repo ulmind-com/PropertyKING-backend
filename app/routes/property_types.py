@@ -10,6 +10,7 @@ from app.database import get_database
 from app.middleware.auth import require_admin
 from app.models.property_type import PropertyTypeCreate, PropertyTypeUpdate, PropertyTypeResponse
 from app.utils.helpers import now_utc
+from app.utils.cache import cache_get, cache_set, cache_invalidate_prefix
 
 router = APIRouter(prefix="/property-types", tags=["Property Types"])
 
@@ -17,21 +18,33 @@ router = APIRouter(prefix="/property-types", tags=["Property Types"])
 @router.get("", response_model=list[PropertyTypeResponse])
 async def list_property_types(include_inactive: bool = False):
     """Get all active property types (public)."""
+    cache_key = f"property_types:{include_inactive}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     db = get_database()
     query = {} if include_inactive else {"is_active": True}
     cursor = db.property_types.find(query).sort("order", 1)
 
+    # Single aggregation for active counts instead of N separate count_documents
+    counts_agg = db.properties.aggregate([
+        {"$match": {"status": "active"}},
+        {"$group": {"_id": "$property_type_id", "count": {"$sum": 1}}},
+    ])
+    counts_map = {str(doc["_id"]): doc["count"] async for doc in counts_agg if doc.get("_id")}
+
     result = []
     async for pt in cursor:
-        count = await db.properties.count_documents({"property_type_id": str(pt["_id"]), "status": "active"})
+        pid = str(pt["_id"])
         result.append(PropertyTypeResponse(
-            id=str(pt["_id"]), name=pt["name"], slug=pt["slug"],
+            id=pid, name=pt["name"], slug=pt["slug"],
             icon=pt.get("icon", "🏠"), icon_url=pt.get("icon_url"),
             description=pt.get("description"), is_active=pt.get("is_active", True),
-            order=pt.get("order", 0), properties_count=count,
+            order=pt.get("order", 0), properties_count=counts_map.get(pid, 0),
             created_at=pt.get("created_at")
         ))
-    return result
+    return cache_set(cache_key, result, ttl_seconds=300)
 
 
 @router.post("", response_model=PropertyTypeResponse, status_code=201)
@@ -46,6 +59,7 @@ async def create_property_type(data: PropertyTypeCreate, admin: dict = Depends(r
 
     doc = {**data.model_dump(), "slug": slug, "created_at": now_utc(), "updated_at": now_utc()}
     result = await db.property_types.insert_one(doc)
+    cache_invalidate_prefix("property_types:")
 
     return PropertyTypeResponse(id=str(result.inserted_id), name=data.name, slug=slug,
         icon=data.icon or "🏠", description=data.description, is_active=data.is_active,
@@ -71,6 +85,7 @@ async def update_property_type(type_id: str, data: PropertyTypeUpdate, admin: di
     update["updated_at"] = now_utc()
 
     await db.property_types.update_one({"_id": ObjectId(type_id)}, {"$set": update})
+    cache_invalidate_prefix("property_types:")
     updated = await db.property_types.find_one({"_id": ObjectId(type_id)})
 
     count = await db.properties.count_documents({"property_type_id": type_id, "status": "active"})
@@ -92,5 +107,6 @@ async def delete_property_type(type_id: str, admin: dict = Depends(require_admin
     result = await db.property_types.delete_one({"_id": ObjectId(type_id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Property type not found")
+    cache_invalidate_prefix("property_types:")
 
     return {"message": "Property type deleted", "success": True}

@@ -367,7 +367,7 @@ class ReefZillowProvider(BaseProvider):
             + f"{beds} bed / {baths} bath"
             + (f", {int(sqft):,} sq ft" if sqft else "")
             + f". Listed at ${price:,.0f}" + ("/mo" if is_rental else "")
-            + (f" against a Zestimate of ${zestimate:,.0f}" if zestimate else "")
+            + (f" against an estimated value of ${zestimate:,.0f}" if zestimate else "")
             + ". Verify all details independently before making an offer."
         )
 

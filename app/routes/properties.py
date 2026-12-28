@@ -17,75 +17,105 @@ from app.models.property import (
     PropertyListResponse, PropertyStatus
 )
 from app.utils.helpers import now_utc, generate_unique_slug, miles_to_meters
+from app.utils.cache import cache_get, cache_set, cache_invalidate_prefix
 from app.services.geocoding import geocode_address
 
 router = APIRouter(prefix="/properties", tags=["Properties"])
 
 
-async def enrich_property(prop: dict, current_user_id: str = None) -> dict:
-    """Enrich a property document with type name, lister info, favorite status."""
+async def enrich_properties_batch(props: List[dict], current_user_id: str = None) -> List[dict]:
+    """Batch-enrich a list of property documents using at most 4 bulk DB queries."""
+    if not props:
+        return props
+
     db = get_database()
 
-    # Property type name
-    if prop.get("property_type_id"):
-        try:
-            pt = await db.property_types.find_one({"_id": ObjectId(prop["property_type_id"])})
-            prop["property_type_name"] = pt["name"] if pt else None
-        except Exception:
-            prop["property_type_name"] = None
-
-    # Amenity names
-    if prop.get("amenities"):
-        amenity_ids = []
-        custom_amenities = []
-        for aid in prop["amenities"]:
+    type_oids, amenity_oids, lister_oids, prop_ids = set(), set(), set(), []
+    for p in props:
+        prop_ids.append(str(p["_id"]))
+        if p.get("property_type_id"):
             try:
-                amenity_ids.append(ObjectId(aid))
+                type_oids.add(ObjectId(p["property_type_id"]))
             except Exception:
-                custom_amenities.append(str(aid))
-        
+                pass
+        for aid in p.get("amenities") or []:
+            try:
+                amenity_oids.add(ObjectId(aid))
+            except Exception:
+                pass
+        if p.get("listed_by"):
+            try:
+                lister_oids.add(ObjectId(p["listed_by"]))
+            except Exception:
+                pass
+
+    async def _fetch_map(collection, oids, projection=None):
+        if not oids:
+            return {}
+        cursor = collection.find({"_id": {"$in": list(oids)}}, projection)
+        return {str(doc["_id"]): doc async for doc in cursor}
+
+    async def _fetch_favs():
+        if not current_user_id or not prop_ids:
+            return set()
+        cursor = db.favorites.find(
+            {"user_id": current_user_id, "property_id": {"$in": prop_ids}},
+            {"property_id": 1},
+        )
+        return {doc["property_id"] async for doc in cursor}
+
+    types_map, amenities_map, listers_map, fav_set = await asyncio.gather(
+        _fetch_map(db.property_types, type_oids, {"name": 1}),
+        _fetch_map(db.amenities, amenity_oids, {"name": 1}),
+        _fetch_map(db.users, lister_oids, {"full_name": 1, "avatar": 1, "lister_type": 1}),
+        _fetch_favs(),
+    )
+
+    for p in props:
+        ptid = str(p["property_type_id"]) if p.get("property_type_id") else ""
+        pt = types_map.get(ptid)
+        if pt:
+            p["property_type_name"] = pt.get("name")
+        elif p.get("property_type_id"):
+            p["property_type_name"] = None
+
         names = []
-        if amenity_ids:
-            cursor = db.amenities.find({"_id": {"$in": amenity_ids}})
-            names = [a["name"] async for a in cursor]
-        
-        prop["amenity_names"] = names + custom_amenities
-    else:
-        prop["amenity_names"] = []
+        for aid in p.get("amenities") or []:
+            am = amenities_map.get(str(aid))
+            if am:
+                names.append(am["name"])
+            else:
+                try:
+                    ObjectId(aid)
+                except Exception:
+                    names.append(str(aid))
+        p["amenity_names"] = names
 
-    # Lister info
-    if prop.get("listed_by"):
-        try:
-            lister = await db.users.find_one({"_id": ObjectId(prop["listed_by"])})
+        if p.get("listed_by"):
+            lister = listers_map.get(str(p["listed_by"]))
             if lister:
-                prop["lister_name"] = lister.get("full_name")
-                prop["lister_avatar"] = lister.get("avatar")
-                prop["lister_type"] = lister.get("lister_type")
-        except Exception:
-            pass
+                p["lister_name"] = lister.get("full_name")
+                p["lister_avatar"] = lister.get("avatar")
+                p["lister_type"] = lister.get("lister_type")
 
-    # Favorite status
-    prop["is_favorited"] = False
-    if current_user_id:
-        fav = await db.favorites.find_one({
-            "user_id": current_user_id,
-            "property_id": str(prop["_id"])
-        })
-        prop["is_favorited"] = fav is not None
+        p["is_favorited"] = str(p["_id"]) in fav_set
 
-    # Claim state — who can claim this, and does the caller already own it
-    claim = prop.get("claim") or {}
-    claim_status = claim.get("status", "unclaimed")
-    # Anything imported from an external source is claimable, distressed or not
-    # — this must stay in step with the guard in routes/claims.submit_claim.
-    prop["is_claimable"] = bool(
-        (prop.get("source") or (prop.get("distress") or {}).get("is_distressed"))
-        and claim_status == "unclaimed"
-    )
-    prop["is_owner"] = bool(
-        current_user_id and str(claim.get("claimed_by") or prop.get("listed_by")) == str(current_user_id)
-    )
+        claim = p.get("claim") or {}
+        claim_status = claim.get("status", "unclaimed")
+        p["is_claimable"] = bool(
+            (p.get("source") or (p.get("distress") or {}).get("is_distressed"))
+            and claim_status == "unclaimed"
+        )
+        p["is_owner"] = bool(
+            current_user_id and str(claim.get("claimed_by") or p.get("listed_by")) == str(current_user_id)
+        )
 
+    return props
+
+
+async def enrich_property(prop: dict, current_user_id: str = None) -> dict:
+    """Enrich a single property document with type name, lister info, favorite status."""
+    await enrich_properties_batch([prop], current_user_id)
     return prop
 
 
@@ -227,7 +257,7 @@ async def list_properties(
     cursor = db.properties.find(query).sort(sort_field, sort_dir).skip(skip).limit(limit)
     raw_props = await cursor.to_list(length=limit)
     current_user_id = current_user["_id"] if current_user else None
-    enriched_props = await asyncio.gather(*(enrich_property(p, current_user_id) for p in raw_props))
+    enriched_props = await enrich_properties_batch(raw_props, current_user_id)
     properties = [build_property_response(p) for p in enriched_props]
 
     return PropertyListResponse(
@@ -280,7 +310,7 @@ async def nearby_properties(
     skip = (page - 1) * limit
     paged = all_results[skip:skip + limit]
 
-    enriched_paged = await asyncio.gather(*(enrich_property(p, current_user_id) for p in paged))
+    enriched_paged = await enrich_properties_batch(paged, current_user_id)
     properties = [build_property_response(p) for p in enriched_paged]
 
     return PropertyListResponse(
@@ -303,11 +333,9 @@ async def my_listings(
     skip = (page - 1) * limit
 
     cursor = db.properties.find(query).sort("created_at", -1).skip(skip).limit(limit)
-    properties = []
-
-    async for prop in cursor:
-        prop = await enrich_property(prop, current_user["_id"])
-        properties.append(build_property_response(prop))
+    raw_props = await cursor.to_list(length=limit)
+    enriched = await enrich_properties_batch(raw_props, current_user["_id"])
+    properties = [build_property_response(p) for p in enriched]
 
     return PropertyListResponse(
         properties=properties,
@@ -351,6 +379,13 @@ async def top_viewed_properties(
     current_user: Optional[dict] = Depends(get_current_user_optional)
 ):
     """Get properties sorted by most views. Only genuinely-viewed properties (views > 0)."""
+    current_user_id = current_user["_id"] if current_user else None
+    cache_key = f"properties:top_viewed:{page}:{limit}" if (not current_user_id and not exclude_ids) else None
+    if cache_key:
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
+
     db = get_database()
     query = {"status": "active", "views_count": {"$gt": 0}}
 
@@ -365,21 +400,22 @@ async def top_viewed_properties(
         if obj_ids:
             query["_id"] = {"$nin": obj_ids}
 
-    total = await db.properties.count_documents(query)
     skip = (page - 1) * limit
+    total, raw_props = await asyncio.gather(
+        db.properties.count_documents(query),
+        db.properties.find(query).sort("views_count", -1).skip(skip).limit(limit).to_list(length=limit),
+    )
 
-    cursor = db.properties.find(query).sort("views_count", -1).skip(skip).limit(limit)
-    properties = []
-    current_user_id = current_user["_id"] if current_user else None
+    enriched = await enrich_properties_batch(raw_props, current_user_id)
+    properties = [build_property_response(p) for p in enriched]
 
-    async for prop in cursor:
-        prop = await enrich_property(prop, current_user_id)
-        properties.append(build_property_response(prop))
-
-    return PropertyListResponse(
+    resp = PropertyListResponse(
         properties=properties, total=total, page=page, limit=limit,
         total_pages=math.ceil(total / limit) if limit > 0 else 0
     )
+    if cache_key:
+        cache_set(cache_key, resp, ttl_seconds=120)
+    return resp
 
 
 @router.get("/recommendations", response_model=PropertyListResponse)
@@ -390,6 +426,13 @@ async def recommended_properties(
     current_user: Optional[dict] = Depends(get_current_user_optional)
 ):
     """Get recommended/featured properties, excluding specified IDs."""
+    current_user_id = current_user["_id"] if current_user else None
+    cache_key = f"properties:recs:{page}:{limit}" if (not current_user_id and not exclude_ids) else None
+    if cache_key:
+        cached = cache_get(cache_key)
+        if cached is not None:
+            return cached
+
     db = get_database()
     query = {"status": "active"}
 
@@ -404,24 +447,24 @@ async def recommended_properties(
         if obj_ids:
             query["_id"] = {"$nin": obj_ids}
 
-    total = await db.properties.count_documents(query)
     skip = (page - 1) * limit
+    total, raw_props = await asyncio.gather(
+        db.properties.count_documents(query),
+        db.properties.find(query).sort([
+            ("favorites_count", -1), ("created_at", -1)
+        ]).skip(skip).limit(limit).to_list(length=limit),
+    )
 
-    cursor = db.properties.find(query).sort([
-        ("favorites_count", -1), ("created_at", -1)
-    ]).skip(skip).limit(limit)
+    enriched = await enrich_properties_batch(raw_props, current_user_id)
+    properties = [build_property_response(p) for p in enriched]
 
-    properties = []
-    current_user_id = current_user["_id"] if current_user else None
-
-    async for prop in cursor:
-        prop = await enrich_property(prop, current_user_id)
-        properties.append(build_property_response(prop))
-
-    return PropertyListResponse(
+    resp = PropertyListResponse(
         properties=properties, total=total, page=page, limit=limit,
         total_pages=math.ceil(total / limit) if limit > 0 else 0
     )
+    if cache_key:
+        cache_set(cache_key, resp, ttl_seconds=120)
+    return resp
 
 
 
@@ -651,6 +694,8 @@ async def create_property(data: PropertyCreate, current_user: dict = Depends(get
 
     result = await db.properties.insert_one(prop_doc)
     prop_doc["_id"] = result.inserted_id
+    cache_invalidate_prefix("properties:")
+    cache_invalidate_prefix("property_types:")
 
     prop_doc = await enrich_property(prop_doc, current_user["_id"])
     return build_property_response(prop_doc)
@@ -680,6 +725,8 @@ async def toggle_property_status(property_id: str, current_user: dict = Depends(
         {"_id": ObjectId(property_id)},
         {"$set": {"status": new_status, "updated_at": now_utc()}}
     )
+    cache_invalidate_prefix("properties:")
+    cache_invalidate_prefix("property_types:")
 
     return {"message": f"Property is now {new_status}", "status": new_status, "success": True}
 
@@ -782,6 +829,7 @@ async def update_property(property_id: str, data: PropertyUpdate, current_user: 
         {"_id": ObjectId(property_id)},
         {"$set": update_data}
     )
+    cache_invalidate_prefix("properties:")
 
     updated = await db.properties.find_one({"_id": ObjectId(property_id)})
     updated = await enrich_property(updated, current_user["_id"])
@@ -811,6 +859,8 @@ async def delete_property(property_id: str, current_user: dict = Depends(get_cur
     await db.inquiries.delete_many({"property_id": property_id})
     await db.reviews.delete_many({"property_id": property_id})
     await db.property_views.delete_many({"property_id": property_id})
+    cache_invalidate_prefix("properties:")
+    cache_invalidate_prefix("property_types:")
 
     return {"message": "Property deleted", "success": True}
 

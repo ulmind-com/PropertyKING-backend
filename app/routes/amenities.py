@@ -11,6 +11,7 @@ from app.database import get_database
 from app.middleware.auth import require_admin
 from app.models.amenity import AmenityCreate, AmenityUpdate, AmenityResponse
 from app.utils.helpers import now_utc
+from app.utils.cache import cache_get, cache_set, cache_invalidate_prefix
 
 router = APIRouter(prefix="/amenities", tags=["Amenities"])
 
@@ -18,6 +19,11 @@ router = APIRouter(prefix="/amenities", tags=["Amenities"])
 @router.get("", response_model=list[AmenityResponse])
 async def list_amenities(category: Optional[str] = None, include_inactive: bool = False):
     """Get all active amenities (public)."""
+    cache_key = f"amenities:{category or ''}:{include_inactive}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     db = get_database()
     query = {} if include_inactive else {"is_active": True}
     if category:
@@ -31,7 +37,7 @@ async def list_amenities(category: Optional[str] = None, include_inactive: bool 
             icon=amenity.get("icon", "✅"), category=amenity.get("category", "indoor"),
             is_active=amenity.get("is_active", True), order=amenity.get("order", 0),
             created_at=amenity.get("created_at")))
-    return result
+    return cache_set(cache_key, result, ttl_seconds=300)
 
 
 @router.post("", response_model=AmenityResponse, status_code=201)
@@ -45,6 +51,7 @@ async def create_amenity(data: AmenityCreate, admin: dict = Depends(require_admi
 
     doc = {**data.model_dump(), "slug": slug, "created_at": now_utc(), "updated_at": now_utc()}
     result = await db.amenities.insert_one(doc)
+    cache_invalidate_prefix("amenities:")
 
     return AmenityResponse(id=str(result.inserted_id), name=data.name, slug=slug,
         icon=data.icon or "✅", category=data.category, is_active=data.is_active,
@@ -68,6 +75,7 @@ async def update_amenity(amenity_id: str, data: AmenityUpdate, admin: dict = Dep
     update["updated_at"] = now_utc()
 
     await db.amenities.update_one({"_id": ObjectId(amenity_id)}, {"$set": update})
+    cache_invalidate_prefix("amenities:")
     updated = await db.amenities.find_one({"_id": ObjectId(amenity_id)})
 
     return AmenityResponse(
@@ -84,4 +92,5 @@ async def delete_amenity(amenity_id: str, admin: dict = Depends(require_admin)):
     result = await db.amenities.delete_one({"_id": ObjectId(amenity_id)})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Amenity not found")
+    cache_invalidate_prefix("amenities:")
     return {"message": "Amenity deleted", "success": True}

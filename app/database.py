@@ -57,6 +57,9 @@ async def create_indexes():
         ("listing_type", 1),
         ("price", 1)
     ])
+    await db.properties.create_index([("status", 1), ("favorites_count", -1), ("created_at", -1)])
+    await db.properties.create_index([("status", 1), ("views_count", -1)])
+    await db.properties.create_index([("status", 1), ("created_at", -1)])
 
     # Property Types
     await db.property_types.create_index("slug", unique=True)
