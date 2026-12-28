@@ -17,6 +17,7 @@ Rules that matter:
 
 from typing import Optional, Dict
 from datetime import datetime, timedelta, timezone
+import re
 import traceback
 
 from app.database import get_database
@@ -435,6 +436,24 @@ async def run_sync(trigger: str = SyncTrigger.SCHEDULE, triggered_by: Optional[s
     return run_doc
 
 
+_BRAND_CLEANUP_RULES = [
+    (re.compile(r"\ba\s+zestimate\b", re.IGNORECASE), "an estimated value"),
+    (re.compile(r"\bzestimate\b", re.IGNORECASE), "estimated value"),
+    (re.compile(r"\bzillow\b", re.IGNORECASE), "PropertyKing"),
+    (re.compile(r"\breefapi\b", re.IGNORECASE), "PropertyKing"),
+]
+
+
+def _clean_listing_text(text: Optional[str]) -> Optional[str]:
+    """Strip third-party provider/trademark terms before storing a listing."""
+    if not text:
+        return text
+    cleaned = text
+    for pattern, replacement in _BRAND_CLEANUP_RULES:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
 async def _upsert_property(
     item: NormalizedProperty,
     settings: SyncSettings,
@@ -450,6 +469,9 @@ async def _upsert_property(
     })
 
     content_hash = item.content_hash()
+
+    clean_title = _clean_listing_text(item.title)
+    clean_description = _clean_listing_text(item.description)
 
     # ── Existing record ──
     if existing:
@@ -477,8 +499,8 @@ async def _upsert_property(
             return "skipped"
 
         update = {
-            "title": item.title,
-            "description": item.description,
+            "title": clean_title,
+            "description": clean_description,
             "price": item.price,
             "details": _details_doc(item),
             "location": await _resolve_location(item, settings, existing),
@@ -499,13 +521,13 @@ async def _upsert_property(
         return "updated"
 
     # ── New record ──
-    slug = await generate_unique_slug(db.properties, item.title or f"distressed-{item.external_id}")
+    slug = await generate_unique_slug(db.properties, clean_title or f"distressed-{item.external_id}")
     property_type_id = type_map.get((item.property_type or "House").lower()) or type_map.get("house")
 
     doc = {
-        "title": item.title,
+        "title": clean_title,
         "slug": slug,
-        "description": item.description,
+        "description": clean_description,
         "property_type_id": property_type_id,
         "listing_type": item.listing_type or "sale",
         "status": "active" if settings.auto_publish else "pending",
